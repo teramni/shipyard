@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "language": "en",
+  "models": {
+    "scout": "flash",
+    "pm": "inherit",
+    "uiux": "pro",
+    "architect": "inherit",
+    "developer_complex": "pro",
+    "developer_standard": "flash",
+    "reviewer": "inherit",
+    "qa": "pro",
+    "devops": "flash",
+    "conflict_resolver": "inherit",
+    "retro": "flash"
+  },
+  "rework": {
+    "max_task_fix_cycles": 3,
+    "max_feature_fix_cycles": 2,
+    "max_conflict_attempts": 1,
+    "architect_escalation": true
+  },
+  "budgets": {
+    "onboard": {
+      "max_tokens": 400000,
+      "max_agents": 4,
+      "max_seconds": 300
+    },
+    "discovery": {
+      "max_tokens": 1500000,
+      "max_agents": 6,
+      "max_seconds": 900
+    },
+    "architecture": {
+      "max_tokens": 1800000,
+      "max_agents": 6,
+      "max_seconds": 900
+    },
+    "bootstrap": {
+      "max_tokens": 1500000,
+      "max_agents": 6,
+      "max_seconds": 900
+    },
+    "build": {
+      "max_tokens": 8000000,
+      "max_agents": 40,
+      "max_seconds": 2400
+    },
+    "verify_release": {
+      "max_tokens": 4000000,
+      "max_agents": 16,
+      "max_seconds": 1800
+    },
+    "bugfix": {
+      "max_tokens": 3000000,
+      "max_agents": 16,
+      "max_seconds": 1500
+    },
+    "retro": {
+      "max_tokens": 500000,
+      "max_agents": 3,
+      "max_seconds": 300
+    }
+  },
+  "artifacts": {
+    "specs_dir": "docs/specs",
+    "adr_dir": "docs/adr",
+    "runs_dir": ".shipyard/runs",
+    "repo_profile_path": ".shipyard/repo-profile.json",
+    "gitignore_runs": true,
+    "commit_permanent_docs": true
+  },
+  "git": {
+    "branch_prefix": "shipyard",
+    "protected_branches": [
+      "main",
+      "master"
+    ],
+    "worktree_mode": "wave_parallel",
+    "github_auto_pr": false,
+    "github_sync_issues": false
+  },
+  "greenfield": {
+    "preferred_stacks": []
+  },
+  "verification": {
+    "require_real_command_evidence": true,
+    "ui_visual_check": true,
+    "commands_override": {
+      "build": null,
+      "lint": null,
+      "typecheck": null,
+      "test": null,
+      "e2e": null
+    }
+  }
+}

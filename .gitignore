@@ -1,0 +1,12 @@
+# Build / package artifacts
+dist/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+*.bak*
