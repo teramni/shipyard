@@ -26,7 +26,7 @@ recover cleanly across conversations or after budget/escalation pauses:
 - `clarifications`: Answers from the smart ambiguity check
 - `base_branch`: Original branch (e.g., `main`)
 - `feature_branch`: `shipyard/<run-id>/feature`
-- `status`: `"initialized" | "running" | "awaiting_gate" | "budget_paused" | "escalate_ceo" | "approved" | "aborted"`
+- `status`: `"initialized" | "running" | "awaiting_gate" | "paused" | "budget_paused" | "escalate_ceo" | "approved" | "aborted"`
 - `current_phase`: Current/next phase identifier
 - `pending_gate`: Gate name awaiting CEO decision (or `null`)
 - `gates`: History of CEO gate decisions + revision feedback
@@ -55,7 +55,7 @@ recover cleanly across conversations or after budget/escalation pauses:
 2. If `git merge` reports conflicts:
    - Conflict Resolver (`inherit`) receives both task specs, the conflicting file list, and conflict markers; resolves conflicts, runs full build + unit tests, and commits the merge.
    - Fresh-context Code Reviewer audits the merge resolution commit (`git show HEAD`).
-   - If resolution or review fails after `max_conflict_attempts` (default `1`), `git merge --abort` restores clean state, Architect diagnoses if enabled, or escalates cleanly to CEO.
+   - If resolution or review fails after `max_conflict_attempts` (default `1`), `git merge --abort` restores clean state and escalates cleanly to CEO with conflict details.
 3. Cleanly merged task worktrees and temporary task branches are removed immediately.
 
 ### Feature-Level Verification Loop (`phase_verify_release.py`)

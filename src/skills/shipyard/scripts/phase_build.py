@@ -59,12 +59,20 @@ max_conflict_attempts = int(rework_cfg.get("max_conflict_attempts", 1))
 architect_escalation_enabled = bool(rework_cfg.get("architect_escalation", True))
 
 reviewer_model = common.resolve_model(cfg, "reviewer")
+reviewer_standard_model = common.resolve_model(cfg, "reviewer_standard")
 arch_model = common.resolve_model(cfg, "architect")
 resolver_model = common.resolve_model(cfg, "conflict_resolver")
+worktree_mode = str((cfg.get("git") or {}).get("worktree_mode") or "wave_parallel").lower()
+lang_note = common.language_instruction(cfg)
 
 spec_file = state["artifacts"].get("spec", "")
 tech_file = state["artifacts"].get("tech_spec", "")
 ux_file = state["artifacts"].get("ux_spec", "")
+ac_lookup = {
+    str(item.get("id")): str(item.get("statement", ""))
+    for item in (state["artifacts"].get("acceptance_criteria") or [])
+    if isinstance(item, dict) and item.get("id")
+}
 
 t0 = time.monotonic()
 
@@ -109,6 +117,7 @@ async def execute_single_task(entry: dict) -> dict:
         cfg,
         "developer_complex" if complexity == "complex" else "developer_standard",
     )
+    task_reviewer_model = reviewer_model if complexity == "complex" else reviewer_standard_model
 
     profile_commands = (repo_profile or {}).get("commands") or {}
     verify_cmds = task.get("verification_commands") or [
@@ -120,6 +129,11 @@ async def execute_single_task(entry: dict) -> dict:
         ]
         if c
     ]
+    task_ac_ids = task.get("acceptance_criteria") or []
+    task_ac_block = "\n".join(
+        f"- **{ac_id}**: {ac_lookup[ac_id]}" if ac_id in ac_lookup else f"- **{ac_id}**"
+        for ac_id in task_ac_ids
+    ) or "- (See task description)"
     ux_note = f"- UX Spec: `{ux_file}`" if (ux_file and task.get("ui_task")) else "- UX Spec: N/A"
 
     standing = f"""You are a Senior Software Engineer (`developer`) working on task `{tid}` for `/shipyard`.
@@ -149,14 +163,17 @@ CRITICAL ISOLATION RULES:
 ## Task Specification
 {task['description']}
 
-- Owned paths: {json.dumps(task.get('owned_paths') or [])}
-- Acceptance Criteria covered: {json.dumps(task.get('acceptance_criteria') or [])}
-- Verification commands to run: {json.dumps(verify_cmds)}
+- Owned paths: {common.compact_json(task.get('owned_paths') or [])}
+- Verification commands to run: {common.compact_json(verify_cmds)}
 
-## Context Documents (Read before coding)
+### Acceptance Criteria Covered (Read full spec only if ambiguous)
+{task_ac_block}
+
+## Context Documents (Read only relevant sections)
 - Product Spec: `{spec_file}`
 - Tech Spec: `{tech_file}`
 {ux_note}
+{lang_note}
 
 ## Steps
 1. Read the relevant sections of the specs and existing files inside `{wt_path}`.
@@ -169,7 +186,32 @@ CRITICAL ISOLATION RULES:
         commit_sha = _ensure_worktree_committed(wt_path, tid, task["title"])
         dev_res["commit_sha"] = commit_sha or dev_res.get("commit_sha", "")
 
+        def _precheck_failure_to_review(check_res: dict) -> dict:
+            blocking = []
+            for item in check_res.get("results") or []:
+                if not item.get("passed"):
+                    blocking.append({
+                        "severity": "HIGH",
+                        "file": "(verification command)",
+                        "line": "",
+                        "issue": f"Command `{item['command']}` exited with code {item['exit_code']}.",
+                        "required_fix": f"Fix the failure and re-run `{item['command']}`. Output tail:\n{item.get('output_tail', '')[:600]}",
+                    })
+            return {
+                "approved": False,
+                "summary": "Deterministic pre-check failed before Code Review (skipped Reviewer LLM call to save tokens).",
+                "blocking_issues": blocking,
+                "non_blocking_notes": [],
+                "security_checked": False,
+            }
+
         async def run_fresh_review(cycle_label: str, last_dev: dict) -> dict:
+            if verify_cmds:
+                precheck = common.run_commands_check(wt_path, verify_cmds)
+                if not precheck["passed"]:
+                    log(f"Task {tid} failed deterministic pre-check ({cycle_label}); skipping Reviewer LLM call.")
+                    return _precheck_failure_to_review(precheck)
+
             review_prompt = f"""You are an independent, adversarial Code Reviewer (`reviewer`) for `/shipyard`.
 You are reviewing task `{tid}` (**{task['title']}**) in a FRESH context.
 
@@ -180,17 +222,18 @@ You are reviewing task `{tid}` (**{task['title']}**) in a FRESH context.
 
 ## Task Contract
 - Description: {task['description']}
-- Owned paths: {json.dumps(task.get('owned_paths') or [])}
-- Acceptance Criteria: {json.dumps(task.get('acceptance_criteria') or [])}
-- Specs to cross-check: `{spec_file}`, `{tech_file}`{f', `{ux_file}`' if (ux_file and task.get('ui_task')) else ''}
+- Owned paths: {common.compact_json(task.get('owned_paths') or [])}
+- Acceptance Criteria:
+{task_ac_block}
+- Specs (consult only if needed): `{spec_file}`, `{tech_file}`{f', `{ux_file}`' if (ux_file and task.get('ui_task')) else ''}
 
 ## Developer's Reported Verification
-{json.dumps(last_dev.get('commands_run') or [], indent=2)}
+{common.compact_json(last_dev.get('commands_run') or [])}
 
 ## Audit Checklist
 1. Inspect the actual git diff and modified files inside `{wt_path}`.
 2. Verify correctness, edge cases, error handling, security (input validation, auth/authz, injection, secrets, path traversal), and adherence to Tech Spec & owned paths.
-3. Verify unit tests genuinely test the behavior (not trivial/mocked-away assertions) and that real test/build commands succeeded (re-run a test command if anything looks suspicious).
+3. Verify unit tests genuinely test the behavior (not trivial/mocked-away assertions) and that real test/build commands succeeded (deterministic pre-check already passed).
 4. Set `approved: true` ONLY if there are ZERO blocking issues. Every blocking issue must specify `severity`, `file`, `line`, `issue`, and `required_fix`.
 
 Return structured JSON via `finish`."""
@@ -198,7 +241,7 @@ Return structured JSON via `finish`."""
                 review_prompt,
                 schema=common.REVIEW_SCHEMA,
                 role=f"Review {tid} ({cycle_label})",
-                model=reviewer_model,
+                model=task_reviewer_model,
                 workspace="inherit",
             )
 
@@ -239,9 +282,9 @@ Fix EVERY blocking finding inside `{wt_path}`, add/update tests to cover the fix
             esc_prompt = f"""You are the Software Architect (`architect`) intervening on blocked task `{tid}` (**{task['title']}**).
 
 Worktree: `{wt_path}` | Diff: `git -C "{wt_path}" diff {feature_branch}..{task_branch}`
-Task spec: {json.dumps(task, indent=2)}
-Rejection history across {len(rejection_history)} review passes:
-{json.dumps(rejection_history, indent=2)}
+Task spec: {common.compact_json(task)}
+Rejection history across {len(rejection_history)} review passes (trimmed):
+{common.compact_json(common.summarize_rejection_history(rejection_history))}
 
 Inspect the code/diff in `{wt_path}` (read-only).
 Determine:
@@ -329,21 +372,27 @@ async def resolve_merge_conflict(task: dict, task_branch: str, conflicts: list, 
         if c
     ]
     tid = task["id"]
+    prior_review_feedback = ""
 
     for attempt in range(1, max_conflict_attempts + 1):
         log(f"Conflict Resolver attempt {attempt}/{max_conflict_attempts} for {tid}: {conflicts}")
+        feedback_section = (
+            f"\n## Prior Attempt Review Feedback (MUST fix before finishing)\n{prior_review_feedback}\n"
+            if prior_review_feedback
+            else ""
+        )
         resolve_prompt = f"""You are the Conflict Resolver (`conflict_resolver`) for `/shipyard`.
-Repository root: `{repo_root}` | Active branch: `{feature_branch}` (currently mid-merge with `{task_branch}`).
+Repository root: `{repo_root}` | Active branch: `{feature_branch}` (merge with `{task_branch}`).
 
 ## Conflicting Files
-{json.dumps(conflicts, indent=2)}
+{common.compact_json(conflicts)}
 
 ## Incoming Task Spec (`{tid}`)
-{json.dumps(task, indent=2)}
+{common.compact_json(task)}
 
 ## Already Merged Tasks in This Wave
-{json.dumps(merged_so_far, indent=2)}
-
+{common.compact_json(merged_so_far)}
+{feedback_section}
 ## Reference Specs
 - Product Spec: `{spec_file}`
 - Tech Spec: `{tech_file}`
@@ -351,14 +400,14 @@ Repository root: `{repo_root}` | Active branch: `{feature_branch}` (currently mi
 ## Instructions
 1. Inspect every conflicted file in `{repo_root}` and preserve the semantics of BOTH the already-merged branch AND incoming task `{tid}` cleanly.
 2. Remove all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
-3. Run verification commands in `{repo_root}`: {json.dumps(verify_cmds)} and ensure everything compiles and passes.
-4. Stage resolved files and complete the merge commit (`git commit --no-edit` or explicit merge message).
+3. Run verification commands in `{repo_root}`: {common.compact_json(verify_cmds)} and ensure everything compiles and passes.
+4. Stage resolved files and commit the resolution on `{feature_branch}` (`git commit --no-edit` if mid-merge, or a normal fix commit if amending a prior attempt).
 5. Return structured JSON via `finish`."""
 
         res = await agent(
             resolve_prompt,
             schema=common.DEV_SCHEMA,
-            role=f"Conflict Resolver {tid}",
+            role=f"Conflict Resolver {tid} (attempt {attempt})",
             model=resolver_model,
             workspace="inherit",
         )
@@ -367,19 +416,20 @@ Repository root: `{repo_root}` | Active branch: `{feature_branch}` (currently mi
         _, unmerged, _ = common.git_run(repo_root, ["diff", "--name-only", "--diff-filter=U"], check=False)
         if unmerged.strip():
             log(f"Unresolved conflict markers remain for {tid}: {unmerged}")
+            prior_review_feedback = f"Unresolved conflict markers remain in: {unmerged.strip()}"
             continue
 
         # Fresh Code Reviewer verifies the merge commit
         review_prompt = f"""You are a fresh-context Code Reviewer verifying a git merge conflict resolution on `{feature_branch}` for task `{tid}` (**{task['title']}**).
 Inspect `git -C "{repo_root}" show HEAD` and verify:
 1. No leftover conflict markers or accidentally dropped changes from either side.
-2. Verification commands ran and passed: {json.dumps(res.get('commands_run') or [])}.
+2. Verification commands ran and passed: {common.compact_json(res.get('commands_run') or [])}.
 3. Code is clean and safe.
 Return structured JSON via `finish`."""
         rev = await agent(
             review_prompt,
             schema=common.REVIEW_SCHEMA,
-            role=f"Review Merge {tid}",
+            role=f"Review Merge {tid} (attempt {attempt})",
             model=reviewer_model,
             workspace="inherit",
         )
@@ -387,6 +437,7 @@ Return structured JSON via `finish`."""
             _, sha, _ = common.git_run(repo_root, ["rev-parse", "--short", "HEAD"], check=False)
             return {"resolved": True, "commit": sha, "summary": res["summary"]}
         log(f"Conflict resolution review rejected for {tid}: {rev['summary']}")
+        prior_review_feedback = f"Summary: {rev['summary']}\n{_format_blocking_issues(rev.get('blocking_issues') or [])}"
 
     common.git_run(repo_root, ["merge", "--abort"], check=False)
     return {
@@ -429,8 +480,14 @@ async def run_all_waves(scope):
                 "task_branch": task_branch,
             })
 
-        log(f"Launching Wave {w_num} tasks in parallel:", [e["task"]["id"] for e in wave_entries])
-        results = await parallel(wave_entries, execute_single_task)
+        if worktree_mode == "sequential":
+            log(f"Launching Wave {w_num} tasks sequentially (worktree_mode=sequential):", [e["task"]["id"] for e in wave_entries])
+            results = []
+            for entry in wave_entries:
+                results.append(await execute_single_task(entry))
+        else:
+            log(f"Launching Wave {w_num} tasks in parallel:", [e["task"]["id"] for e in wave_entries])
+            results = await parallel(wave_entries, execute_single_task)
 
         escalations = [r for r in results if r["status"] != "approved"]
         approved_results = [r for r in results if r["status"] == "approved"]

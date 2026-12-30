@@ -9,6 +9,7 @@
     "developer_complex": "pro",
     "developer_standard": "flash",
     "reviewer": "inherit",
+    "reviewer_standard": "flash",
     "qa": "pro",
     "devops": "flash",
     "conflict_resolver": "inherit",

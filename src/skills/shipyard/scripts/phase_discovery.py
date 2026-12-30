@@ -45,7 +45,8 @@ specs_rel = (cfg.get("artifacts") or {}).get("specs_dir", "docs/specs")
 spec_path = repo_root / specs_rel / f"{state['slug']}.md"
 ux_spec_path = rdir / "ux-spec.md"
 repo_profile = common.load_repo_profile(repo_root)
-templates_ref = common.read_reference("templates.md")
+prd_template = common.read_template_section("1.")
+lang_note = common.language_instruction(cfg)
 
 t0 = time.monotonic()
 
@@ -61,7 +62,7 @@ uiux_model = common.resolve_model(cfg, "uiux")
 
 async def run_discovery(scope):
     phase("PM — Product Specification")
-    profile_block = json.dumps(repo_profile, indent=2) if repo_profile else "Greenfield repository (no existing codebase)."
+    profile_block = common.compact_json(repo_profile) if repo_profile else "Greenfield repository (no existing codebase)."
     feedback_block = (
         f"\n## CEO Revision Feedback (MUST address every item)\n{feedback}\n"
         if feedback
@@ -76,12 +77,12 @@ async def run_discovery(scope):
     pm_prompt = f"""You are the Product Manager (`pm`) for `/shipyard`.
 Repository root: `{repo_root}`
 Run ID: `{run_id}` | Track: `{state['track']}` | Greenfield: `{state['greenfield']}` | Mode: `{mode}`
-
+{lang_note}
 ## CEO Goal
 {state['goal']}
 
 ## CEO Clarifications
-{json.dumps(state.get('clarifications') or {}, indent=2)}
+{common.compact_json(state.get('clarifications') or {})}
 {feedback_block}
 ## Repository Profile
 {profile_block}
@@ -91,7 +92,7 @@ Run ID: `{run_id}` | Track: `{state['track']}` | Greenfield: `{state['greenfield
 2. If brownfield, inspect relevant existing docs/code briefly to ground your spec in reality (do NOT modify source code).
 3. Write the specification markdown file to: `{spec_path}` (create parent directories if needed).
 4. Follow the PRD / Feature Spec template conventions below:
-{templates_ref[:2200]}
+{prd_template}
 5. Every Acceptance Criterion (`AC-1`, `AC-2`, ...) MUST be concrete, observable, and directly testable by QA.
 6. Set `ui_applicable` truthfully (`true` if user-facing UI/frontend changes are needed, `false` for pure backend/API/CLI/infra).
 

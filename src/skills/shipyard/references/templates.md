@@ -104,7 +104,7 @@ flowchart TD
           "id": "T1",
           "title": "Short task title",
           "description": "Exact implementation instructions and contracts",
-          "complexity": "pro",
+          "complexity": "complex",
           "depends_on": [],
           "owned_paths": ["src/auth/tokenStore.ts", "tests/auth/tokenStore.test.ts"],
           "acceptance_criteria": ["AC-1", "AC-2"],

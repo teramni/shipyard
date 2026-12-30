@@ -1,0 +1,44 @@
+{
+  "architecture_summary": "Source repository for the `shipyard` Antigravity plugin and `/shipyard` 7-role AI software company skill. `src/plugin.json` and `src/hooks.json` define the plugin metadata and a run-scoped `PreToolUse` safety hook (`src/hooks/safety_guard.py`) that protects configured branches and blocks destructive/cloud commands when `.shipyard/runs/.active` is present. `src/skills/shipyard/SKILL.md`, `config.default.json`, and `references/` (`roles.md`, `tracks-and-gates.md`, `templates.md`) drive orchestration via a shared zero-dependency Python stdlib library/CLI (`src/skills/shipyard/scripts/common.py`) and top-level-await `run_workflow` scripts (`phase_onboard.py`, `phase_discovery.py`, `phase_architecture.py`, `phase_bootstrap.py`, `phase_build.py`, `phase_verify_release.py`, `phase_bugfix.py`, `phase_retro.py`). `scripts/pack.sh` validates and packages `src/` plus `install.sh` into `dist/shipyard-<version>.tar.gz`, and `.github/workflows/` runs `unittest` discovery, packing, archive install smoke checks, and tag-based GitHub releases.",
+  "commands": {
+    "build": "./scripts/pack.sh",
+    "e2e": "",
+    "install": "./install.sh",
+    "lint": "",
+    "test": "python3 -m unittest discover -s tests -v",
+    "typecheck": ""
+  },
+  "conventions": [
+    "Zero third-party Python dependencies; all scripts and hooks rely strictly on the Python 3 standard library (CI targets Python 3.12).",
+    "Single source of truth for plugin version in src/plugin.json, read by install.sh, scripts/pack.sh, and .github/workflows/release.yml.",
+    "run_workflow phase scripts (src/skills/shipyard/scripts/phase_*.py) use top-level await and are syntax-checked with ast.PyCF_ALLOW_TOP_LEVEL_AWAIT.",
+    "Tests live in tests/test_*.py using Python unittest with tempfile.TemporaryDirectory for isolated git repository fixtures.",
+    "Packaging (scripts/pack.sh) and installation (install.sh) validate all JSON and Python files before copying and exclude __pycache__, *.pyc, *.pyo, .DS_Store, and *.bak*."
+  ],
+  "existing_rules_files": [],
+  "frameworks": [
+    "Antigravity plugin / run_workflow",
+    "unittest"
+  ],
+  "has_ui": false,
+  "key_directories": [
+    "src",
+    "src/hooks",
+    "src/skills/shipyard",
+    "src/skills/shipyard/references",
+    "src/skills/shipyard/scripts",
+    "scripts",
+    "tests",
+    ".github/workflows"
+  ],
+  "languages": [
+    "Python",
+    "Bash",
+    "Markdown",
+    "JSON"
+  ],
+  "package_manager": "",
+  "repo_name": "shipyard",
+  "ui_stack": "",
+  "updated_at": "2026-12-30T08:37:51Z"
+}

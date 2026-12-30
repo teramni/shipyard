@@ -48,7 +48,14 @@ common.save_state(repo_root, run_id, state)
 
 arch_model = common.resolve_model(cfg, "architect")
 devops_model = common.resolve_model(cfg, "devops")
-scout_model = common.resolve_model(cfg, "scout")
+
+BOOTSTRAP_DEVOPS_SCHEMA = {
+    **common.DEV_SCHEMA,
+    "properties": {
+        **common.DEV_SCHEMA["properties"],
+        "repo_profile": common.SCOUT_SCHEMA,
+    },
+}
 
 
 async def run_bootstrap(scope):
@@ -95,28 +102,29 @@ Read `{tech_file}` and inspect the Wave 0 skeleton just committed.
 1. Create/refine `.gitignore` (keeping `.shipyard/runs/` ignored too if appropriate), `.env.example`, CI workflow (e.g. `.github/workflows/ci.yml` running lint, typecheck, build, and tests), and a clean `Dockerfile` / `Makefile` if appropriate for the stack.
 2. Validate any config syntax where possible (e.g., JSON/YAML/Dockerfile syntax check).
 3. Stage and commit your Wave 0 delivery files on `{state['feature_branch']}`.
+4. Include an accurate `repo_profile` object in your `finish` output summarizing the newly bootstrapped stack, directories, conventions, and exact install/build/lint/typecheck/test/e2e commands (eliminates a redundant Scout agent call).
 
 Return structured JSON via `finish` matching the required schema."""
 
     devops_res = await agent(
         devops_prompt,
-        schema=common.DEV_SCHEMA,
+        schema=BOOTSTRAP_DEVOPS_SCHEMA,
         role="Wave 0 — DevOps Baseline",
         model=devops_model,
         workspace="inherit",
     )
     log("Wave 0 DevOps result:", devops_res["summary"])
 
-    phase("Wave 0 — Profile New Baseline")
-    scout_prompt = f"""You are the Codebase Scout profiling the freshly bootstrapped greenfield repository at `{repo_root}`.
-Inspect the Wave 0 manifests, configs, and test/lint/build commands (READ-ONLY) and return the accurate repo profile via `finish`."""
-    profile = await agent(
-        scout_prompt,
-        schema=common.SCOUT_SCHEMA,
-        role="Scout — Wave 0 Profile",
-        model=scout_model,
-        workspace="inherit",
-    )
+    profile = devops_res.get("repo_profile")
+    if not profile:
+        profile = {
+            "repo_name": repo_root.name,
+            "languages": [],
+            "frameworks": [],
+            "commands": {},
+            "conventions": [],
+            "architecture_summary": arch_res["summary"],
+        }
     return {"architect": arch_res, "devops": devops_res, "profile": profile}
 
 

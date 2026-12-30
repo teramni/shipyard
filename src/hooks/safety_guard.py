@@ -21,7 +21,58 @@ from pathlib import Path
 from typing import Optional
 
 
-PROTECTED_BRANCHES = {"main", "master"}
+DEFAULT_PROTECTED_BRANCHES = {"main", "master"}
+
+
+def load_protected_branches(repo_root: Path) -> set[str]:
+    """Load `git.protected_branches` from `.shipyard/config.{json,yaml,yml}` if present."""
+    candidates = [
+        repo_root / ".shipyard" / "config.json",
+        repo_root / ".shipyard" / "config.yaml",
+        repo_root / ".shipyard" / "config.yml",
+    ]
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8")
+            if candidate.suffix.lower() == ".json":
+                data = json.loads(text)
+                branches = ((data.get("git") or {}).get("protected_branches")) if isinstance(data, dict) else None
+                if isinstance(branches, list) and branches:
+                    return {str(b).strip() for b in branches if str(b).strip()}
+            else:
+                # Lightweight YAML extraction for `protected_branches` without importing common.py
+                m = re.search(r"protected_branches\s*:\s*\[([^\]]*)\]", text)
+                if m:
+                    items = [p.strip().strip('"').strip("'") for p in m.group(1).split(",") if p.strip()]
+                    if items:
+                        return set(items)
+                lines = text.splitlines()
+                found_key = False
+                key_indent = 0
+                items: list[str] = []
+                for raw in lines:
+                    stripped = raw.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    indent = len(raw) - len(raw.lstrip(" "))
+                    if re.match(r"protected_branches\s*:", stripped):
+                        found_key = True
+                        key_indent = indent
+                        continue
+                    if found_key:
+                        if stripped.startswith("- "):
+                            val = stripped[2:].strip().strip('"').strip("'")
+                            if val:
+                                items.append(val)
+                        elif indent <= key_indent:
+                            break
+                if items:
+                    return set(items)
+        except Exception:
+            continue
+    return set(DEFAULT_PROTECTED_BRANCHES)
 
 
 def find_repo_root(start: Path) -> Optional[Path]:
@@ -162,10 +213,9 @@ def strip_quoted_strings(cmd: str) -> str:
 SEGMENT_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 
 
-def extract_effective_cd(raw_cmd: str, default_cwd: Path) -> Path:
-    """Best-effort check if the first segment does `cd <dir>` so branch checks
-    inspect the intended worktree rather than the parent repo."""
-    m = re.match(r"^\s*cd\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", raw_cmd)
+def extract_effective_cd(seg: str, default_cwd: Path) -> Path:
+    """Resolve `cd <dir>` within a single command segment."""
+    m = re.match(r"^\s*cd\s+(?:\"([^\"]+)\"|'([^']+)'|(\S+))", seg)
     if not m:
         return default_cwd
     target = m.group(1) or m.group(2) or m.group(3)
@@ -174,43 +224,83 @@ def extract_effective_cd(raw_cmd: str, default_cwd: Path) -> Path:
     p = Path(os.path.expanduser(target))
     if not p.is_absolute():
         p = default_cwd / p
-    return p if p.exists() else default_cwd
+    return p.resolve() if p.exists() else default_cwd
+
+
+def _is_dangerous_rm_target(token: str, repo_root: Path) -> bool:
+    """Return True if an `rm -rf` target token points to root, home, system dirs, or `.git`."""
+    cleaned = token.strip().strip('"').strip("'")
+    if not cleaned or cleaned.startswith("-"):
+        return False
+    # Exact root/home/system directory targets (not deep subpaths inside a workspace).
+    normalized = cleaned.rstrip("/") or "/"
+    exact_forbidden = {"/", "~", "$HOME", "${HOME}", "/home", "/mnt", "/etc", "/usr", "/var", "/opt", "/root"}
+    if normalized in exact_forbidden:
+        return True
+    # Block deleting `.git` directly or any path ending in `/.git`
+    if normalized == ".git" or normalized.endswith("/.git"):
+        return True
+    # Block deleting top-level system trees outside the active repo root
+    system_prefixes = ("/etc/", "/usr/", "/var/", "/opt/", "/root/")
+    if cleaned.startswith(system_prefixes):
+        return True
+    # If inside /mnt/ or /home/, allow targets strictly inside repo_root; block siblings/parents
+    if cleaned.startswith(("/mnt/", "/home/")):
+        try:
+            target_path = Path(cleaned).resolve()
+            root_resolved = repo_root.resolve()
+            if target_path == root_resolved or target_path in root_resolved.parents:
+                return True
+            if root_resolved in target_path.parents:
+                return False
+        except OSError:
+            return True
+    return False
 
 
 def check_command(raw_cmd: str, cwd: Path, repo_root: Path) -> Optional[str]:
     """Return a denial reason if `raw_cmd` violates shipyard run safety policies."""
+    protected_branches = load_protected_branches(repo_root)
+    protected_alt = "|".join(re.escape(b) for b in sorted(protected_branches))
     stripped = strip_quoted_strings(raw_cmd)
     segments = [s.strip() for s in SEGMENT_SPLIT_RE.split(stripped) if s.strip()]
-    effective_cwd = extract_effective_cd(raw_cmd, cwd)
+    raw_segments = [s.strip() for s in SEGMENT_SPLIT_RE.split(raw_cmd) if s.strip()]
+    effective_cwd = cwd
 
-    for seg in segments:
+    for idx, seg in enumerate(segments):
+        raw_seg = raw_segments[idx] if idx < len(raw_segments) else seg
+        # Track `cd` transitions sequentially across segments
+        new_cwd = extract_effective_cd(raw_seg, effective_cwd)
+        if new_cwd != effective_cwd:
+            effective_cwd = new_cwd
+
         # 1. Block git force pushes and direct pushes to protected branches
         if re.search(r"\bgit\b(?:\s+-\S+(?:\s+\S+)?)*\s+push\b", seg):
             if re.search(r"(?:^|\s)(?:-f|--force|--force-with-lease|--force-if-includes)(?:\s|$)", seg):
                 return "Force-pushing (`git push --force` / `-f`) is prohibited during a /shipyard run."
-            if re.search(r"(?:^|\s|:)(?:main|master)(?:\s|$)", seg):
-                return "Pushing directly to `main`/`master` is prohibited during a /shipyard run."
+            if re.search(rf"(?:^|\s|:)(?:{protected_alt})(?:\s|$)", seg):
+                return f"Pushing directly to protected branch ({', '.join(sorted(protected_branches))}) is prohibited during a /shipyard run."
 
-        # 2. Block direct commits/merges/rebases/resets when HEAD is on main/master
-        #    (unless targeting an explicit `-C <worktree>` path)
+        # 2. Block direct commits/merges/rebases/resets when HEAD is on a protected branch
+        #    (unless targeting an explicit `-C <worktree>` path in THIS segment)
         if re.search(r"\bgit\b(?:\s+-\S+(?:\s+\S+)?)*\s+(?:commit|merge|rebase|cherry-pick)\b", seg):
-            branch_dir = _extract_git_c_dir(raw_cmd, effective_cwd)
+            branch_dir = _extract_git_c_dir(raw_seg, effective_cwd)
             branch = current_git_branch(branch_dir)
-            if branch in PROTECTED_BRANCHES:
+            if branch in protected_branches:
                 return (
                     f"Direct git mutations (`commit`/`merge`/`rebase`) on protected branch "
                     f"`{branch}` are blocked during a /shipyard run. Use the feature or task worktree branch."
                 )
 
         if re.search(r"\bgit\b(?:\s+-\S+(?:\s+\S+)?)*\s+reset\b.*--hard\b", seg):
-            branch_dir = _extract_git_c_dir(raw_cmd, effective_cwd)
+            branch_dir = _extract_git_c_dir(raw_seg, effective_cwd)
             branch = current_git_branch(branch_dir)
-            if branch in PROTECTED_BRANCHES:
+            if branch in protected_branches:
                 return f"Hard reset on protected branch `{branch}` is blocked during a /shipyard run."
 
         # 3. Block deleting protected branches or altering global git config
-        if re.search(r"\bgit\b.*\bbranch\b.*-[dD]\s+(?:main|master)\b", seg):
-            return "Deleting `main`/`master` is prohibited."
+        if re.search(rf"\bgit\b.*\bbranch\b.*-[dD]\s+(?:{protected_alt})\b", seg):
+            return f"Deleting protected branch ({', '.join(sorted(protected_branches))}) is prohibited."
         if re.search(r"\bgit\b.*\bconfig\b.*--global\b", seg):
             return "Modifying global git config is prohibited during a /shipyard run."
 
@@ -241,19 +331,21 @@ def check_command(raw_cmd: str, cwd: Path, repo_root: Path) -> Optional[str]:
             if re.search(pattern, seg):
                 return reason
 
-        # 5. Block catastrophic rm -rf outside workspace or targeting repo .git
+        # 5. Block catastrophic rm -rf targeting root, home, system dirs, repo root, or `.git`
         if re.search(r"\brm\b.*-[a-zA-Z]*r[a-zA-Z]*f|\brm\b.*-[a-zA-Z]*f[a-zA-Z]*r", seg):
-            if re.search(r"(?:^|\s)(?:/|~|\$HOME|\$\{HOME\}|/home|/mnt|/etc|/usr|/var)(?:/|\s|$)", seg):
-                return "Destructive `rm -rf` targeting root, home, or system paths is blocked."
-            if re.search(r"(?:^|\s)\.?/?\.git(?:/|\s|$)", seg):
-                return "Deleting the `.git` directory is prohibited."
+            rm_match = re.search(r"\brm\b(.*)$", raw_seg)
+            if rm_match:
+                tokens = rm_match.group(1).split()
+                for tok in tokens:
+                    if tok in (".git",) or tok.endswith("/.git"):
+                        return "Deleting the `.git` directory is prohibited."
+                    if _is_dangerous_rm_target(tok, repo_root):
+                        return "Destructive `rm -rf` targeting root, home, system paths, or repo root is blocked."
 
         # 6. Block credential/key exfiltration or mutation
-        if re.search(r"(?:~|\$HOME|/home/[^/\s]+)/\.(?:ssh|aws|kube|gnupg|netrc)\b", raw_cmd):
+        if re.search(r"(?:~|\$HOME|/home/[^/\s]+)/\.(?:ssh|aws|kube|gnupg|netrc)\b", raw_seg):
             return "Accessing user credential directories (`~/.ssh`, `~/.aws`, `~/.kube`, etc.) is blocked during /shipyard runs."
 
-    # Keep repo_root referenced for future path-containment extensions
-    _ = repo_root
     return None
 
 

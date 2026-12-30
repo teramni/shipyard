@@ -152,12 +152,21 @@ def parse_simple_yaml(text: str) -> Any:
                     result_list.append(_parse_scalar(rest))
             return result_list, index
 
+        def _parse_block_scalar(start_idx: int, parent_indent: int, style: str) -> tuple[str, int]:
+            folded = style.startswith(">")
+            chunks: list[str] = []
+            idx = start_idx
+            while idx < len(lines) and lines[idx][0] > parent_indent:
+                chunks.append(lines[idx][1])
+                idx += 1
+            return (" ".join(chunks) if folded else "\n".join(chunks)), idx
+
         result_dict: dict[str, Any] = {}
         while index < len(lines):
             ind, content = lines[index]
             if ind < min_indent or ind != first_indent:
                 break
-            if content.startswith("- "):
+            if content.startswith("- ") or content == "-":
                 break
             if ":" not in content:
                 index += 1
@@ -166,10 +175,24 @@ def parse_simple_yaml(text: str) -> Any:
             key = key.strip().strip('"').strip("'")
             val_str = val_str.strip()
             index += 1
-            if val_str:
+            if val_str in ("|", "|-", "|+", ">", ">-", ">+"):
+                block_val, index = _parse_block_scalar(index, ind, val_str)
+                result_dict[key] = block_val
+            elif val_str:
                 result_dict[key] = _parse_scalar(val_str)
             elif index < len(lines) and lines[index][0] > ind:
                 nested, index = parse_block(index, lines[index][0])
+                result_dict[key] = nested
+            elif (
+                index < len(lines)
+                and lines[index][0] == ind
+                and (lines[index][1].startswith("- ") or lines[index][1] == "-")
+            ):
+                # Support same-indent YAML block lists:
+                # items:
+                # - one
+                # - two
+                nested, index = parse_block(index, ind)
                 result_dict[key] = nested
             else:
                 result_dict[key] = None
@@ -254,11 +277,37 @@ def resolve_model(cfg: dict[str, Any], role_key: str) -> str:
     return val if val in VALID_MODELS else "inherit"
 
 
+def compact_json(data: Any) -> str:
+    """Serialize data as compact JSON (no indentation) to save prompt tokens."""
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def language_instruction(cfg: dict[str, Any]) -> str:
+    """Return a concise output-language directive when config `language` is non-English."""
+    lang = str((cfg or {}).get("language") or "en").strip()
+    if not lang or lang.lower().startswith("en"):
+        return ""
+    return f"\n## Language Requirement\nWrite human-facing prose, specs, summaries, and reports in `{lang}` (keep code, identifiers, file paths, and JSON keys in English).\n"
+
+
+def read_template_section(heading_prefix: str) -> str:
+    """Extract a single `## <heading_prefix>...` section from `references/templates.md`."""
+    content = read_reference("templates.md")
+    if not content:
+        return ""
+    pattern = re.compile(rf"(^##\s+{re.escape(heading_prefix)}[^\n]*\n.*?)(?=^##\s+|\Z)", re.MULTILINE | re.DOTALL)
+    m = pattern.search(content)
+    return m.group(1).strip() if m else content[:1800]
+
+
 def resolve_budget(cfg: dict[str, Any], phase_name: str, args: Optional[dict[str, Any]] = None) -> dict[str, int]:
     args = args or {}
     budgets = cfg.get("budgets") or {}
     base = dict(budgets.get(phase_name) or {"max_tokens": 2000000, "max_agents": 12, "max_seconds": 1200})
-    mult = float(args.get("budget_multiplier", 1.0) or 1.0)
+    raw_mult = args.get("budget_multiplier", 1.0)
+    mult = float(raw_mult) if raw_mult is not None else 1.0
+    if mult <= 0:
+        raise ValueError(f"budget_multiplier must be positive, got {mult}")
     if mult != 1.0:
         base["max_tokens"] = int(base["max_tokens"] * mult)
         base["max_agents"] = max(int(base["max_agents"] * mult), base["max_agents"] + 2)
@@ -538,6 +587,107 @@ def get_diff_summary(repo_root: str | Path, base_ref: str, head_ref: str = "HEAD
     }
 
 
+def get_bounded_diff(repo_root: str | Path, base_ref: str, head_ref: str = "HEAD", max_chars: int = 8000) -> str:
+    """Return a bounded unified diff snippet to reduce redundant agent repo scans."""
+    rc, out, _ = git_run(repo_root, ["diff", f"{base_ref}..{head_ref}"], check=False)
+    if rc != 0 or not out:
+        return ""
+    if len(out) <= max_chars:
+        return out
+    return out[:max_chars] + f"\n... (diff truncated at {max_chars} chars; run `git diff {base_ref}..{head_ref}` for full diff)"
+
+
+def run_commands_check(cwd: str | Path, commands: list[str], timeout_seconds: int = 300) -> dict[str, Any]:
+    """Run verification commands deterministically in `cwd` before spawning a Code Reviewer."""
+    results: list[dict[str, Any]] = []
+    all_passed = True
+    for cmd in commands:
+        cmd = (cmd or "").strip()
+        if not cmd:
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                shell=True,
+                text=True,
+                capture_output=True,
+                timeout=timeout_seconds,
+            )
+            combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            snippet = combined[-1500:] if len(combined) > 1500 else combined
+            passed = proc.returncode == 0
+            if not passed:
+                all_passed = False
+            results.append({
+                "command": cmd,
+                "exit_code": proc.returncode,
+                "passed": passed,
+                "output_tail": snippet,
+            })
+        except subprocess.TimeoutExpired:
+            all_passed = False
+            results.append({
+                "command": cmd,
+                "exit_code": 124,
+                "passed": False,
+                "output_tail": f"Command timed out after {timeout_seconds}s.",
+            })
+        except OSError as exc:
+            all_passed = False
+            results.append({
+                "command": cmd,
+                "exit_code": 127,
+                "passed": False,
+                "output_tail": str(exc),
+            })
+    return {"passed": all_passed, "results": results}
+
+
+def summarize_rejection_history(history: list[dict[str, Any]], max_issues_per_cycle: int = 6) -> list[dict[str, Any]]:
+    """Trim rejection/verification history down to concise blocking facts to avoid prompt bloat."""
+    trimmed: list[dict[str, Any]] = []
+    for item in history or []:
+        entry: dict[str, Any] = {"cycle": item.get("cycle")}
+        if item.get("summary"):
+            entry["summary"] = str(item["summary"])[:300]
+        if item.get("blocking_issues"):
+            entry["blocking_issues"] = [
+                {
+                    "severity": i.get("severity"),
+                    "file": i.get("file"),
+                    "line": i.get("line"),
+                    "issue": str(i.get("issue", ""))[:240],
+                    "required_fix": str(i.get("required_fix", ""))[:240],
+                }
+                for i in (item["blocking_issues"] or [])[:max_issues_per_cycle]
+            ]
+        for key in ("review", "qa", "uiux_review"):
+            sub = item.get(key)
+            if isinstance(sub, dict):
+                sub_summary: dict[str, Any] = {}
+                if "approved" in sub:
+                    sub_summary["approved"] = sub["approved"]
+                if "passed" in sub:
+                    sub_summary["passed"] = sub["passed"]
+                if sub.get("blocking_issues"):
+                    sub_summary["blocking_issues"] = [
+                        (
+                            f"{b.get('file')}:{b.get('line','')} {str(b.get('issue',''))[:180]}"
+                            if isinstance(b, dict)
+                            else str(b)[:180]
+                        )
+                        for b in (sub["blocking_issues"] or [])[:max_issues_per_cycle]
+                    ]
+                if sub.get("blocking_defects"):
+                    sub_summary["blocking_defects"] = [
+                        str(d)[:200] for d in (sub["blocking_defects"] or [])[:max_issues_per_cycle]
+                    ]
+                entry[key] = sub_summary
+        trimmed.append(entry)
+    return trimmed
+
+
 def check_github_available() -> bool:
     return shutil.which("gh") is not None
 
@@ -548,8 +698,11 @@ def validate_task_dag(tasks_data: dict[str, Any]) -> list[str]:
     waves = tasks_data.get("waves")
     if not isinstance(waves, list) or not waves:
         return ["Task DAG must contain a non-empty 'waves' list."]
+    # Sort waves by numeric wave index so out-of-order lists don't cause false dep errors
+    indexed_waves = [w for w in waves if isinstance(w, dict)]
+    indexed_waves.sort(key=lambda w: w.get("wave") if isinstance(w.get("wave"), int) else -1)
     seen_ids: dict[str, int] = {}
-    for w in waves:
+    for w in indexed_waves:
         w_num = w.get("wave")
         if not isinstance(w_num, int) or w_num < 1:
             errors.append(f"Invalid wave number: {w_num}")
@@ -558,7 +711,6 @@ def validate_task_dag(tasks_data: dict[str, Any]) -> list[str]:
         if not tasks:
             errors.append(f"Wave {w_num} has no tasks.")
             continue
-        wave_task_ids: set[str] = set()
         for t in tasks:
             tid = str(t.get("id") or "").strip()
             if not tid:
@@ -567,7 +719,6 @@ def validate_task_dag(tasks_data: dict[str, Any]) -> list[str]:
             if tid in seen_ids:
                 errors.append(f"Duplicate task id: {tid}")
             seen_ids[tid] = w_num
-            wave_task_ids.add(tid)
         for t in tasks:
             tid = str(t.get("id") or "").strip()
             for dep in t.get("depends_on") or []:
@@ -858,6 +1009,13 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
     repo = Path(args.repo).resolve()
     repo.mkdir(parents=True, exist_ok=True)
     cfg = load_config(repo)
+    active_file = active_marker_path(repo, cfg)
+    if active_file.is_file() and not getattr(args, "force", False):
+        existing_id = active_file.read_text(encoding="utf-8").strip()
+        raise RuntimeError(
+            f"Another /shipyard run is currently active ({existing_id}). "
+            f"Pause/abort it first, resume it, or re-run with --force."
+        )
     greenfield = args.greenfield.lower() == "true"
     ui_applicable = args.ui.lower() == "true"
     track = args.track.lower()
@@ -894,6 +1052,7 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
 
     rdir = run_dir_path(repo, run_id, cfg)
     rdir.mkdir(parents=True, exist_ok=True)
+    onboard_needed = (not greenfield) and needs_onboard(repo)
 
     state: dict[str, Any] = {
         "run_id": run_id,
@@ -909,7 +1068,7 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         "base_branch": base_branch,
         "feature_branch": feature_branch,
         "status": "initialized",
-        "current_phase": "onboard" if (not greenfield and needs_onboard(repo)) else ("bugfix" if track == "bug" else "discovery"),
+        "current_phase": "onboard" if onboard_needed else ("bugfix" if track == "bug" else "discovery"),
         "pending_gate": None,
         "gates": [],
         "artifacts": {},
@@ -936,7 +1095,7 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any]:
         "track": track,
         "greenfield": greenfield,
         "ui_applicable": ui_applicable,
-        "needs_onboard": (not greenfield) and needs_onboard(repo),
+        "needs_onboard": onboard_needed,
         "safety_hook_armed": True,
     }
 
@@ -1080,6 +1239,7 @@ def main() -> int:
     p_init.add_argument("--ui", default="false")
     p_init.add_argument("--greenfield", default="false")
     p_init.add_argument("--clarifications-json", default="")
+    p_init.add_argument("--force", action="store_true", help="Override an existing active run marker")
 
     p_gate = sub.add_parser("gate")
     p_gate.add_argument("--repo", required=True)

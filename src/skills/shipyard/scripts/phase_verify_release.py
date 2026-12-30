@@ -114,21 +114,26 @@ Implement the requested changes cleanly, update/add tests, run verification comm
         )
         _commit_if_dirty("fix(shipyard): address CEO final gate revision feedback")
 
-    async def run_verification_pass(pass_label: str) -> dict:
-        phase(f"QA Verification ({pass_label})")
-        ui_qa_instructions = (
-            "4. UI Verification: Because `ui_applicable` is true, check whether Playwright, Cypress, Vitest/Jest DOM, or headless browser tooling is available in the repo/environment. Run real browser/visual/E2E checks if available; otherwise run component/DOM/a11y tests and clearly report the exact verification mode in `ui_verification_mode`."
-            if ui_visual_enabled
-            else "4. UI Verification: Not applicable (non-UI task); set `ui_verification_mode` to `skipped (non-UI)`."
-        )
+    async def run_verification_pass(pass_label: str, prev_ver: dict | None = None) -> dict:
+        run_qa_flag = True if prev_ver is None else (not prev_ver["qa"]["passed"])
+        run_rev_flag = True if prev_ver is None else (not prev_ver["review"]["approved"])
+        run_ux_flag = ui_applicable and (True if prev_ver is None else (not prev_ver["uiux_review"]["approved"]))
 
-        qa_prompt = f"""You are an independent QA Engineer (`qa`) executing full feature verification for `/shipyard` ({pass_label}).
+        if run_qa_flag:
+            phase(f"QA Verification ({pass_label})")
+            ui_qa_instructions = (
+                "4. UI Verification: Because `ui_applicable` is true, check whether Playwright, Cypress, Vitest/Jest DOM, or headless browser tooling is available in the repo/environment. Run real browser/visual/E2E checks if available; otherwise run component/DOM/a11y tests and clearly report the exact verification mode in `ui_verification_mode`."
+                if ui_visual_enabled
+                else "4. UI Verification: Not applicable (non-UI task); set `ui_verification_mode` to `skipped (non-UI)`."
+            )
+
+            qa_prompt = f"""You are an independent QA Engineer (`qa`) executing full feature verification for `/shipyard` ({pass_label}).
 Repository root: `{repo_root}` | Branch: `{feature_branch}` (base: `{base_branch}`)
 
 ## Inputs to Read First
 - Product Spec & Acceptance Criteria: `{spec_file}`
 - Tech Spec: `{tech_file}`
-- Known Repo Commands: {json.dumps(effective_cmds, indent=2)}
+- Known Repo Commands: {common.compact_json(effective_cmds)}
 
 ## Responsibilities
 1. Detect and run the full real repository verification suite (build, lint, typecheck, existing regression tests). Never fabricate command results.
@@ -138,16 +143,20 @@ Repository root: `{repo_root}` | Branch: `{feature_branch}` (base: `{base_branch
 5. Write a detailed Markdown QA report to `{qa_report_path}` including an explicit AC Traceability Matrix and command logs.
 
 Return structured JSON via `finish`."""
-        qa_res = await agent(
-            qa_prompt,
-            schema=common.QA_SCHEMA,
-            role=f"QA Engineer ({pass_label})",
-            model=qa_model,
-            workspace="inherit",
-        )
-        _commit_if_dirty(f"test(shipyard): add/update QA acceptance tests ({pass_label})")
+            qa_res = await agent(
+                qa_prompt,
+                schema=common.QA_SCHEMA,
+                role=f"QA Engineer ({pass_label})",
+                model=qa_model,
+                workspace="inherit",
+            )
+            _commit_if_dirty(f"test(shipyard): add/update QA acceptance tests ({pass_label})")
+        else:
+            log(f"Skipping QA ({pass_label}) — already passed in prior cycle.")
+            qa_res = prev_ver["qa"]
 
-        phase(f"Holistic Code Review{' + UI/UX Audit' if ui_applicable else ''} ({pass_label})")
+        if run_rev_flag or run_ux_flag:
+            phase(f"Holistic Code Review{' + UI/UX Audit' if run_ux_flag else ''} ({pass_label})")
 
         async def run_holistic_review(_):
             rev_prompt = f"""You are an independent Principal Code Reviewer (`reviewer`) performing the HOLISTIC FINAL AUDIT for `/shipyard` ({pass_label}).
@@ -192,18 +201,28 @@ Return structured JSON via `finish`."""
                 workspace="inherit",
             )
 
-        if ui_applicable:
+        if run_rev_flag and run_ux_flag:
             audit_results = await parallel(["review", "uiux"], lambda kind: run_holistic_review(kind) if kind == "review" else run_uiux_audit(kind))
             review_res, ux_review_res = audit_results[0], audit_results[1]
-        else:
+        elif run_rev_flag:
             review_res = await run_holistic_review("review")
-            ux_review_res = {
-                "approved": True,
-                "summary": "Auto-skipped (non-UI task).",
-                "verification_method": "skipped",
-                "blocking_issues": [],
-                "non_blocking_notes": [],
-            }
+            ux_review_res = (
+                prev_ver["uiux_review"]
+                if prev_ver is not None
+                else {
+                    "approved": True,
+                    "summary": "Auto-skipped (non-UI task).",
+                    "verification_method": "skipped",
+                    "blocking_issues": [],
+                    "non_blocking_notes": [],
+                }
+            )
+        elif run_ux_flag:
+            review_res = prev_ver["review"]
+            ux_review_res = await run_uiux_audit("uiux")
+        else:
+            review_res = prev_ver["review"]
+            ux_review_res = prev_ver["uiux_review"]
 
         all_passed = bool(qa_res["passed"] and review_res["approved"] and ux_review_res["approved"])
         return {
@@ -228,13 +247,13 @@ Repository root: `{repo_root}`
 
 ## Blocking Findings to Resolve
 - QA passed: `{ver['qa']['passed']}`
-  QA defects: {json.dumps(ver['qa'].get('blocking_defects') or [], indent=2)}
+  QA defects: {common.compact_json(ver['qa'].get('blocking_defects') or [])}
 - Holistic Code Review approved: `{ver['review']['approved']}`
-  Review blocking issues: {json.dumps(ver['review'].get('blocking_issues') or [], indent=2)}
+  Review blocking issues: {common.compact_json(ver['review'].get('blocking_issues') or [])}
 - UI/UX Review approved: `{ver['uiux_review']['approved']}`
-  UI/UX blocking issues: {json.dumps(ver['uiux_review'].get('blocking_issues') or [], indent=2)}
+  UI/UX blocking issues: {common.compact_json(ver['uiux_review'].get('blocking_issues') or [])}
 
-Fix EVERY blocking defect cleanly, run `{json.dumps(effective_cmds)}`, commit on `{feature_branch}`, and return JSON via `finish`."""
+Fix EVERY blocking defect cleanly, run `{common.compact_json(effective_cmds)}`, commit on `{feature_branch}`, and return JSON via `finish`."""
         await agent(
             fix_prompt,
             schema=common.DEV_SCHEMA,
@@ -243,7 +262,7 @@ Fix EVERY blocking defect cleanly, run `{json.dumps(effective_cmds)}`, commit on
             workspace="inherit",
         )
         _commit_if_dirty(f"fix(shipyard): resolve verification defects (cycle {cycle})")
-        ver = await run_verification_pass(f"fix-{cycle}")
+        ver = await run_verification_pass(f"fix-{cycle}", prev_ver=ver)
 
     arch_diag = None
     if (not ver["passed"]) and architect_escalation_enabled:
@@ -251,8 +270,8 @@ Fix EVERY blocking defect cleanly, run `{json.dumps(effective_cmds)}`, commit on
         phase("Architect — Feature Verification Escalation")
         esc_prompt = f"""You are the Software Architect (`architect`) intervening after feature-level verification failed across {len(history)} pass(es) on `{feature_branch}`.
 Repository root: `{repo_root}` | Spec: `{spec_file}` | Tech Spec: `{tech_file}`
-Verification history:
-{json.dumps(history, indent=2)}
+Verification history (trimmed):
+{common.compact_json(common.summarize_rejection_history(history))}
 
 Inspect the codebase (read-only), identify the root cause, and determine if 1 final Architect-guided fix pass is `recoverable: true` or if CEO intervention is needed. Return JSON via `finish`."""
         arch_diag = await agent(
@@ -276,9 +295,19 @@ Fix all issues, run verification commands, commit on `{feature_branch}`, and ret
                 workspace="inherit",
             )
             _commit_if_dirty("fix(shipyard): apply architect-guided verification fix")
-            ver = await run_verification_pass("post-architect")
+            ver = await run_verification_pass("post-architect", prev_ver=ver)
 
     # Write durable Review summary artifact
+    blocking_lines = []
+    for item in ver["review"].get("blocking_issues") or []:
+        if isinstance(item, dict):
+            loc = f"{item.get('file', '?')}:{item.get('line', '')}".rstrip(":")
+            blocking_lines.append(
+                f"- **[{item.get('severity', 'HIGH')}]** `{loc}` — {item.get('issue', '')} (Fix: {item.get('required_fix', '')})"
+            )
+        else:
+            blocking_lines.append(f"- {item}")
+
     review_md = [
         f"# Holistic Code Review & UI/UX Sign-Off (`{run_id}`)",
         "",
@@ -289,7 +318,7 @@ Fix all issues, run verification commands, commit on `{feature_branch}`, and ret
         ver["review"]["summary"],
         "",
         "## Blocking Issues",
-        json.dumps(ver["review"].get("blocking_issues") or [], indent=2),
+        "\n".join(blocking_lines) or "- None",
         "",
         "## Non-Blocking Notes",
         "\n".join(f"- {n}" for n in (ver["review"].get("non_blocking_notes") or [])) or "- None",

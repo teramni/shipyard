@@ -46,11 +46,27 @@ phase("Post-Ship Retrospective")
 
 
 async def run_retro(scope):
+    state_digest = {
+        "run_id": state.get("run_id"),
+        "track": state.get("track"),
+        "goal": state.get("goal"),
+        "status": state.get("status"),
+        "completed_waves": (state.get("build_progress") or {}).get("completed_waves", []),
+        "tasks": {
+            tid: {
+                "status": info.get("status"),
+                "cycles": info.get("cycles"),
+                "reason": info.get("reason"),
+            }
+            for tid, info in ((state.get("build_progress") or {}).get("tasks") or {}).items()
+        },
+        "metrics": state.get("metrics"),
+    }
     prompt = f"""You are the Engineering Retrospective Analyst for `/shipyard`.
 Repository root: `{repo_root}` | Run ID: `{run_id}`
 
-## Run State & Metrics
-{json.dumps(state, indent=2)}
+## Run State & Metrics (Digest)
+{common.compact_json(state_digest)}
 
 ## Instructions (DO NOT edit committed repository files)
 1. Inspect the run artifacts in `{rdir}` (build-summary.json, qa-report.md, review-report.md, PR_SUMMARY.md if present) and `.shipyard/repo-profile.json` if present.
@@ -91,6 +107,10 @@ try:
 except BudgetExceeded as exc:
     elapsed = round(time.monotonic() - t0, 2)
     toks = tokens_used()
+    state["status"] = "budget_paused"
+    state["current_phase"] = "retro"
+    common.record_metrics(state, "retro", toks, elapsed)
+    common.save_state(repo_root, run_id, state)
     print(json.dumps({
         "status": "budget_paused",
         "phase": "retro",

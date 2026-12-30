@@ -48,6 +48,7 @@ adr_dir = repo_root / adr_rel
 next_adr = common.next_adr_number(repo_root, cfg)
 repo_profile = common.load_repo_profile(repo_root)
 preferred_stacks = (cfg.get("greenfield") or {}).get("preferred_stacks") or []
+lang_note = common.language_instruction(cfg)
 
 t0 = time.monotonic()
 
@@ -63,7 +64,7 @@ devops_model = common.resolve_model(cfg, "devops")
 async def run_architecture(scope):
     spec_file = state["artifacts"].get("spec", "")
     ux_file = state["artifacts"].get("ux_spec", "")
-    profile_block = json.dumps(repo_profile, indent=2) if repo_profile else "Greenfield repository (empty/new project)."
+    profile_block = common.compact_json(repo_profile) if repo_profile else "Greenfield repository (empty/new project)."
     feedback_block = (
         f"\n## CEO Revision Feedback (MUST address every item)\n{feedback}\n"
         if feedback
@@ -97,7 +98,7 @@ In <= 12 bullet points, advise the Architect on repo-level delivery consideratio
     arch_prompt = f"""You are the Software Architect (`architect`) for `/shipyard`.
 Repository root: `{repo_root}`
 Run ID: `{run_id}` | Track: `{state['track']}` | Mode: `{mode}` | Greenfield: `{state['greenfield']}`
-
+{lang_note}
 ## Inputs to Read First
 - Product Spec: `{spec_file}`
 - UX Spec: `{ux_file or 'N/A (non-UI task)'}`
@@ -162,11 +163,12 @@ try:
 
     common.atomic_write_json(tasks_path, arch_result)
 
-    # Commit permanent specs & ADRs cleanly to the feature branch if present
-    common.git_run(repo_root, ["add", (cfg.get("artifacts") or {}).get("specs_dir", "docs/specs"), adr_rel], check=False)
-    rc_diff, _, _ = common.git_run(repo_root, ["diff", "--cached", "--quiet"], check=False)
-    if rc_diff != 0:
-        common.git_run(repo_root, ["commit", "-m", f"docs(shipyard): add specs and ADRs for {state['slug']}"], check=False)
+    # Commit permanent specs & ADRs cleanly to the feature branch when configured
+    if (cfg.get("artifacts") or {}).get("commit_permanent_docs", True):
+        common.git_run(repo_root, ["add", (cfg.get("artifacts") or {}).get("specs_dir", "docs/specs"), adr_rel], check=False)
+        rc_diff, _, _ = common.git_run(repo_root, ["diff", "--cached", "--quiet"], check=False)
+        if rc_diff != 0:
+            common.git_run(repo_root, ["commit", "-m", f"docs(shipyard): add specs and ADRs for {state['slug']}"], check=False)
 
     state["artifacts"]["tech_spec"] = arch_result["tech_spec_path"]
     state["artifacts"]["adrs"] = arch_result["adr_paths"]

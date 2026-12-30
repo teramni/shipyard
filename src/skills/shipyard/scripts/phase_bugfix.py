@@ -159,19 +159,28 @@ Return structured JSON via `finish`."""
 
         async def verify_bugfix(label: str) -> tuple[dict, dict]:
             phase(f"Independent Review & QA ({label})")
+            diff_summary = common.get_diff_summary(repo_root, base_branch, feature_branch)
+            bounded_diff = common.get_bounded_diff(repo_root, base_branch, feature_branch, max_chars=8000)
 
             async def run_rev(_):
                 p = f"""You are an independent Code Reviewer auditing a bugfix on `{feature_branch}` ({label}).
-Inspect `git -C "{repo_root}" diff {base_branch}..{feature_branch}` (READ-ONLY).
+Inspect changes (READ-ONLY). Changed files: {common.compact_json(diff_summary.get('changed_files') or [])}
 Bug: {state['goal']}
 Root cause: {triage['root_cause']}
+
+## Bounded Diff (`{base_branch}..{feature_branch}`)
+```diff
+{bounded_diff}
+```
+
 Verify the fix truly addresses the root cause (not a band-aid), introduces no regressions or security issues, and has a solid regression test.
 Return structured JSON via `finish`."""
                 return await agent(p, schema=common.REVIEW_SCHEMA, role=f"Review Bugfix ({label})", model=reviewer_model, workspace="inherit")
 
             async def run_qa(_):
                 p = f"""You are an independent QA Engineer verifying a bugfix on `{feature_branch}` ({label}).
-Repository root: `{repo_root}` | Repro command: `{triage.get('repro_command')}` | Commands: {json.dumps(effective_cmds)}
+Repository root: `{repo_root}` | Repro command: `{triage.get('repro_command')}` | Commands: {common.compact_json(effective_cmds)}
+Changed files: {common.compact_json(diff_summary.get('changed_files') or [])}
 1. Run the regression test AND full test/build/lint suite for real.
 2. Confirm the bug is resolved and no regressions were introduced.
 3. Write concise verification evidence to `{qa_report_path}`.
@@ -206,8 +215,8 @@ Fix every issue cleanly, re-run regression + full test suite, commit on `{featur
             phase("Architect — Bugfix Escalation")
             esc_prompt = f"""You are the Software Architect intervening on a stuck bugfix on `{feature_branch}`.
 Bug: {state['goal']}
-Triage: {json.dumps(triage, indent=2)}
-Rejection history: {json.dumps(rejection_history, indent=2)}
+Triage: {common.compact_json(triage)}
+Rejection history (trimmed): {common.compact_json(common.summarize_rejection_history(rejection_history))}
 Inspect `git -C "{repo_root}" diff {base_branch}..{feature_branch}` (read-only) and return diagnosis & recovery instructions via `finish`."""
             arch_diag = await agent(esc_prompt, schema=common.ARCHITECT_ESCALATION_SCHEMA, role="Architect — Bugfix Escalation", model=arch_model, workspace="inherit")
             if arch_diag["recoverable"]:
